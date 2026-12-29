@@ -11,7 +11,8 @@
 //     float buffers, with no intermediate interleaved copy.
 #include "upscalex.h"
 
-#include <onnxruntime/onnxruntime_cxx_api.h>
+#include <onnxruntime_cxx_api.h>  // flat form: works with both the system
+// (/usr/include/onnxruntime/) and SDK tarball (include/) header layouts
 
 #include <cuda_runtime.h>
 #include <immintrin.h>
