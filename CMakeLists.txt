@@ -9,9 +9,11 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-# CPU Haswell (AVX2) optimizations
+# CPU optimizations (Haswell default for the shipped binaries; pass
+# -DUPSCALEX_CPU_ARCH=native on build hosts like Google Colab).
+set(UPSCALEX_CPU_ARCH "haswell" CACHE STRING "CPU -march target for x86_64 builds")
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  add_compile_options(-O3 -march=haswell -mtune=haswell -ffast-math)
+  add_compile_options(-O3 -march=${UPSCALEX_CPU_ARCH} -mtune=${UPSCALEX_CPU_ARCH} -ffast-math)
 endif()
 
 # --- ONNX Runtime (native Arch package: onnxruntime-opt-cuda) ---
@@ -96,4 +98,10 @@ target_compile_definitions(upscalex PRIVATE
   UPSCALEX_DEFAULT_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/WinkyUpscaler-2/weights")
 target_include_directories(upscalex PRIVATE "${STB_INCLUDE_DIR}")
 target_link_libraries(upscalex PRIVATE upscalex_core)
-install(TARGETS upscalex RUNTIME DESTINATION bin)
+
+# --- Video CLI (ffmpeg pipes + 3-thread pipeline) ---
+add_executable(upscalex-video src/video_cli.cpp)
+target_compile_definitions(upscalex-video PRIVATE
+  UPSCALEX_DEFAULT_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/WinkyUpscaler-2/weights")
+target_link_libraries(upscalex-video PRIVATE upscalex_core)
+install(TARGETS upscalex upscalex-video RUNTIME DESTINATION bin)

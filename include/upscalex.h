@@ -1,5 +1,6 @@
 /*
- * upscalex - C ABI for the WinkyUpscaler 2 x4 super-resolution engine.
+ * upscalex - C ABI for the WinkyUpscaler 2 super-resolution engine (x4
+ * model, optionally delivered at 2x via area downscale).
  *
  * All functions are synchronous. Calls on the same context are serialized
  * internally. Inputs and outputs are interleaved 8-bit RGB or BGR buffers;
@@ -15,7 +16,7 @@
 extern "C" {
 #endif
 
-#define UPSCALEX_ABI_VERSION 1
+#define UPSCALEX_ABI_VERSION 2
 
 #define UPSCALEX_DEFAULT_DEVICE_ID 0
 #define UPSCALEX_DEFAULT_TILE_SIZE 256
@@ -43,10 +44,14 @@ typedef struct upscalex_options {
     const char* model_path;             /* Required: WinkyUpscaler2-*_x4_dynamic.onnx */
     int device_id;                      /* CUDA device id (default 0) */
     size_t gpu_mem_limit_bytes;         /* CUDA EP gpu_mem_limit (default 1024 MiB) */
-    int tile_size;                      /* Core tile size in pixels (default 256) */
+    int tile_size;                      /* Core tile in pixels (default 256);
+                                           <= 0 = full-frame single pass */
     int overlap;                        /* Context pixels per side, discarded (default 32) */
     upscalex_algo_search_t algo_search; /* default HEURISTIC */
     void* external_ort_env;             /* Optional OrtEnv* to share; NOT owned */
+    int scale;                        /* Output scale: 2 or 4 (default 4) */
+    int use_tensorrt;                 /* Non-zero: try TensorRT EP before CUDA */
+    int enable_fp16;                  /* Non-zero: FP16 TensorRT engines (needs use_tensorrt) */
 } upscalex_options_t;
 
 /*
@@ -70,9 +75,10 @@ upscalex_ctx_t* upscalex_create(const upscalex_options_t* opts,
 int upscalex_warmup(upscalex_ctx_t* ctx);
 
 /*
- * 4x super-resolution:
+ * Super-resolution at the context scale (options.scale, 2 or 4; the model
+ * always runs at 4x and scale 2 area-downscales its output):
  *   src: w x h interleaved RGB (run_rgb) or BGR (run_bgr), 3 bytes/pixel.
- *   dst: (4*w) x (4*h) with the same channel order as src, 3 bytes/pixel.
+ *   dst: (scale*w) x (scale*h) with the same channel order as src, 3 bytes/pixel.
  * src_stride / dst_stride are bytes per row (<= 0 means tightly packed).
  * cb may be NULL. Returns UPSCALEX_OK or a negative error code.
  */
@@ -93,6 +99,8 @@ void upscalex_destroy(upscalex_ctx_t* ctx);
 const char* upscalex_last_error(const upscalex_ctx_t* ctx);
 const char* upscalex_input_shape(const upscalex_ctx_t* ctx);
 const char* upscalex_output_shape(const upscalex_ctx_t* ctx);
+/* Active provider label: "TensorRT+CUDA" or "CUDA" ("" when unloaded). */
+const char* upscalex_provider_name(const upscalex_ctx_t* ctx);
 
 #ifdef __cplusplus
 }

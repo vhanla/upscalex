@@ -93,6 +93,30 @@ Flags:
 
 Alpha is dropped on load; output is always 3-channel RGB PNG. Batch mode pays the warmup once for all images.
 
+## Video CLI (upscalex-video)
+
+High-throughput video mode for 16 GB Tensor-Core GPUs (Tesla T4 / L4 on Colab):
+three threads (ffmpeg decode -> GPU inference -> ffmpeg encode) over raw BGR24
+pipes with bounded queues (4 frames), audio stream-copied.
+
+```bash
+upscalex-video -i in.mp4 -o out.mp4 --model detailed --tile 0 --scale 4 \
+  --tensorrt --fp16 --codec h264_nvenc --crf 18 --verbose
+```
+
+- `--tile 0` runs the full frame in one pass (odd sizes reflect-padded to even);
+  on a 640x360x50 test clip this measured 10.7 s vs 19.8 s tiled on a GTX 1650
+  (PSNR 50.2 dB between the two outputs; differences are tile-context seams).
+- `--scale 2|4` (default 4): the model always runs 4x; scale 2 delivers an exact
+  2x2 area box-downscale of the clamped 4x samples ((a+b+c+d+2)/4, AVX2).
+- `--tensorrt` registers the TensorRT EP first (engine cache enabled) with
+  `--fp16` for FP16 engines; if the provider is unavailable it falls back to
+  CUDA cleanly (bit-identical output). `--verbose` reports GPU, provider,
+  live FPS/realtime factor and ETA.
+- `scripts/colab_setup_and_bench.sh` inspects the instance, installs the ORT
+  GPU SDK + TensorRT runtime, downloads the models, builds with
+  `-march=native` (`-DUPSCALEX_CPU_ARCH=native`) and benchmarks.
+
 ## Benchmarks (GTX 1650, TU116 4 GiB)
 
 Measured with CLI defaults (tile 256, overlap 32, fixed part 320x320, cuDNN `EXHAUSTIVE`, warmup excluded from tile/total timing):
