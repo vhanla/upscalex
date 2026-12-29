@@ -45,6 +45,14 @@ if(NOT ONNXRUNTIME_CUDA_PROVIDER_LIBRARY)
     "install onnxruntime-opt-cuda (or onnxruntime-cuda).")
 endif()
 get_filename_component(ONNXRUNTIME_INCLUDE_PARENT "${ONNXRUNTIME_INCLUDE_DIR}" DIRECTORY)
+# Preset cache paths (e.g. from the Colab script) are trusted blindly by
+# find_path/find_library, so verify the files really exist.
+if(NOT EXISTS "${ONNXRUNTIME_INCLUDE_DIR}/onnxruntime_cxx_api.h")
+  message(FATAL_ERROR "ONNX Runtime headers not found under ${ONNXRUNTIME_INCLUDE_DIR}. If this came from a preset cache variable, the SDK download probably failed.")
+endif()
+if(NOT EXISTS "${ONNXRUNTIME_LIBRARY}")
+  message(FATAL_ERROR "ONNX Runtime library not found: ${ONNXRUNTIME_LIBRARY}")
+endif()
 
 # --- CUDA toolkit (native Arch package: cuda, headers under /opt/cuda) ---
 find_path(CUDART_INCLUDE_DIR

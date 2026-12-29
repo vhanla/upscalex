@@ -82,14 +82,49 @@ if [ -z "$ORT_VER" ]; then
   ORT_VER="$(python3 -c 'import onnxruntime; print(onnxruntime.__version__)' 2>/dev/null || true)"
 fi
 echo "onnxruntime-gpu version: ${ORT_VER:-unknown}"
-SDK_DIR="/content/ort-sdk-${ORT_VER:-latest}"
-if [ ! -f "$SDK_DIR/lib/libonnxruntime.so" ]; then
-  echo "==> downloading official SDK onnxruntime-linux-x64-gpu-${ORT_VER}.tgz"
-  curl -L --fail --retry 3 -o /tmp/ort.tgz \
-    "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-gpu-${ORT_VER}.tgz"
-  mkdir -p "$SDK_DIR"
-  tar xzf /tmp/ort.tgz -C "$SDK_DIR" --strip-components=1
+
+# The pip version may not have a same-named GitHub SDK asset (1.32 renamed
+# flavors to onnxruntime-linux-x64-gpu_cuda13-<ver>.tgz), so pick the asset
+# by CUDA major from the latest release API, with versioned fallbacks.
+CUDA_MAJOR="$(nvcc --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\)\..*/\1/p' | head -1)"
+[ -z "$CUDA_MAJOR" ] && CUDA_MAJOR=13
+echo "CUDA major for SDK flavor: $CUDA_MAJOR"
+
+LATEST_JSON="$(curl -fsSL --max-time 30 https://api.github.com/repos/microsoft/onnxruntime/releases/latest 2>/dev/null || true)"
+pick_asset() {
+  printf '%s' "$LATEST_JSON" | grep -o ""browser_download_url": \"[^\"]*$1[^\"]*\"" | head -1 | sed 's/.*: "//; s/"$//'
+}
+CANDIDATES=()
+U1="$(pick_asset "onnxruntime-linux-x64-gpu_cuda${CUDA_MAJOR}-")"; [ -n "$U1" ] && CANDIDATES+=("$U1")
+U2="$(pick_asset "onnxruntime-linux-x64-gpu-[0-9]")";        [ -n "$U2" ] && CANDIDATES+=("$U2")
+if [ -n "$ORT_VER" ]; then
+  CANDIDATES+=("https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-gpu_cuda${CUDA_MAJOR}-${ORT_VER}.tgz")
+  CANDIDATES+=("https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-gpu-${ORT_VER}.tgz")
 fi
+for ver in 1.31.1 1.30.0 1.29.0; do
+  CANDIDATES+=("https://github.com/microsoft/onnxruntime/releases/download/v${ver}/onnxruntime-linux-x64-gpu_cuda${CUDA_MAJOR}-${ver}.tgz")
+  CANDIDATES+=("https://github.com/microsoft/onnxruntime/releases/download/v${ver}/onnxruntime-linux-x64-gpu-${ver}.tgz")
+done
+
+SDK_DIR=""
+for url in "${CANDIDATES[@]}"; do
+  cand_dir="/content/ort-sdk-$(basename "$url" .tgz | sed 's/onnxruntime-linux-x64-//')"
+  if [ -f "$cand_dir/lib/libonnxruntime.so" ]; then SDK_DIR="$cand_dir"; break; fi
+  echo "==> trying ORT SDK: $url"
+  if curl -L --fail --retry 2 -o /tmp/ort.tgz "$url"; then
+    mkdir -p "$cand_dir"
+    if tar xzf /tmp/ort.tgz -C "$cand_dir" --strip-components=1 && [ -f "$cand_dir/include/onnxruntime_cxx_api.h" ]; then
+      SDK_DIR="$cand_dir"
+      break
+    fi
+    echo "warning: asset downloaded but SDK layout incomplete, trying next candidate"
+  fi
+done
+if [ -z "$SDK_DIR" ] || [ ! -f "$SDK_DIR/include/onnxruntime_cxx_api.h" ] || [ ! -f "$SDK_DIR/lib/libonnxruntime.so" ] || [ ! -f "$SDK_DIR/lib/libonnxruntime_providers_cuda.so" ]; then
+  echo "error: could not obtain a usable ONNX Runtime SDK (tried: ${CANDIDATES[*]})"
+  exit 1
+fi
+echo "ORT SDK ready: $SDK_DIR"
 echo "SDK providers:"
 ls "$SDK_DIR/lib" | grep providers || true
 if [ -f "$SDK_DIR/lib/libonnxruntime_providers_tensorrt.so" ]; then
@@ -142,10 +177,11 @@ cmake -S . -B build-colab -DCMAKE_BUILD_TYPE=Release \
   -DONNXRUNTIME_CUDA_PROVIDER_LIBRARY="$SDK_DIR/lib/libonnxruntime_providers_cuda.so" \
   -DCUDART_INCLUDE_DIR=/usr/local/cuda/include \
   -DCUDART_LIBRARY="$CUDA_LIB"
-cmake --build build-colab -j "$(nproc)"
+cmake --build build-colab -j "$(nproc)" || { echo "error: build failed"; exit 1; }
 ls -lh build-colab/upscalex build-colab/upscalex-video
-cmake --install build-colab --prefix /usr/local
+cmake --install build-colab --prefix /usr/local || { echo "error: install failed"; exit 1; }
 echo "installed: $(command -v upscalex || true) $(command -v upscalex-video || true)"
+command -v upscalex-video >/dev/null || { echo "error: upscalex-video not on PATH after install"; exit 1; }
 
 # ------------------------------------------------------------- Drive helper --
 # upscalex_drive_video <input-on-Drive> <output-on-Drive> [extra args...]
