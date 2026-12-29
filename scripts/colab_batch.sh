@@ -22,6 +22,16 @@
 #     --model fast --tile 0 --scale 4 --tensorrt --fp16 --codec h264_nvenc --verbose
 set -euo pipefail
 
+# Make libnvinfer.so.10 findable for the TensorRT EP even from shells that
+# did not inherit the setup script's LD_LIBRARY_PATH (pip installs the TRT
+# libs under the tensorrt_libs package dir, not tensorrt/lib).
+if [ -z "${UPSCALEX_TRT_LIB_DIR:-}" ]; then
+  _purelib="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])' 2>/dev/null || true)"
+  _found="$(find "${_purelib:-/usr/local/lib/python3.13/dist-packages}" -name 'libnvinfer.so.10*' 2>/dev/null | head -1)"
+  [ -n "$_found" ] && UPSCALEX_TRT_LIB_DIR="$(dirname "$_found")"
+fi
+[ -n "${UPSCALEX_TRT_LIB_DIR:-}" ] && export LD_LIBRARY_PATH="$UPSCALEX_TRT_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
 IN="${1:?usage: colab_batch.sh <input> <output> [chunk_seconds] [-- args...]}"
 OUT="${2:?usage: colab_batch.sh <input> <output> [chunk_seconds] [-- args...]}"
 CHUNK="${3:-600}"
