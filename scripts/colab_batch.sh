@@ -44,11 +44,17 @@ LIST="$PARTS_DIR/concat.txt"
 DRIVE_PARTS_DIR="${BATCH_DRIVE_DIR:-}"
 [ -n "$DRIVE_PARTS_DIR" ] && mkdir -p "$DRIVE_PARTS_DIR"
 
+# A part only counts as done when it has frames AND its container duration
+# covers (almost) the whole chunk window: a chunk interrupted by Ctrl+C or a
+# dropped session produces a shorter, valid-looking MP4 that must be redone,
+# never treated as complete. $1 = path, $2 = expected duration in seconds.
 part_is_valid() {
   [ -s "$1" ] || return 1
-  local frames
+  local frames dur
   frames="$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of csv=p=0 "$1" 2>/dev/null || true)"
-  printf '%s' "$frames" | grep -qE '^[0-9]+$' && [ "$frames" -gt 0 ]
+  printf '%s' "$frames" | grep -qE '^[0-9]+$' && [ "$frames" -gt 0 ] || return 1
+  dur="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$1" 2>/dev/null || true)"
+  awk -v d="$dur" -v e="$2" 'BEGIN { exit !(d >= e - 2) }' 2>/dev/null
 }
 
 i=0
@@ -58,9 +64,12 @@ while [ "$s" -lt "$DUR_INT" ]; do
   drive_part=""
   [ -n "$DRIVE_PARTS_DIR" ] && drive_part="$DRIVE_PARTS_DIR/$(basename "$part")"
   echo "file '$part'" >> "$LIST"
-  if part_is_valid "$part"; then
+  exp=$CHUNK
+  rem=$((DUR_INT - s))
+  [ "$rem" -lt "$exp" ] && exp=$rem
+  if part_is_valid "$part" "$exp"; then
     echo "==> chunk $i (${s}s) already done locally, skipping"
-  elif [ -n "$drive_part" ] && part_is_valid "$drive_part"; then
+  elif [ -n "$drive_part" ] && part_is_valid "$drive_part" "$exp"; then
     echo "==> chunk $i (${s}s) not local; restoring from Drive backup"
     cp "$drive_part" "$part"
   else
@@ -68,7 +77,7 @@ while [ "$s" -lt "$DUR_INT" ]; do
     rm -f "$part"
     upscalex-video -i "$IN" -o "$part" --start "$s" --duration "$CHUNK" "$@" \
       || { echo "error: chunk $i failed; rerun this script to resume from chunk $i" >&2; exit 1; }
-    if ! part_is_valid "$part"; then
+    if ! part_is_valid "$part" "$exp"; then
       echo "error: chunk $i produced no valid frames; rerun to retry this chunk" >&2
       exit 1
     fi
