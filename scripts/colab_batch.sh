@@ -11,7 +11,12 @@
 # <output>. Progress per chunk is the upscalex-video --verbose bar of the
 # extra args you pass.
 #
+# Set BATCH_DRIVE_DIR to a Google Drive directory to mirror every finished
+# chunk there immediately (and restore missing chunks from it on rerun), so
+# a dead Colab session loses nothing: a fresh VM resumes from Drive.
+#
 # Example (Colab, fast full-frame with TensorRT FP16):
+#   BATCH_DRIVE_DIR=/content/drive/MyDrive/Kaliman_fast_x4.parts \
 #   bash scripts/colab_batch.sh /content/work/Kaliman.avi \
 #     /content/work/Kaliman_fast_x4.mp4 600 -- \
 #     --model fast --tile 0 --scale 4 --tensorrt --fp16 --codec h264_nvenc --verbose
@@ -33,25 +38,47 @@ echo "==> $IN: ${DUR_INT}s in ${CHUNK}s chunks -> $PARTS_DIR/"
 
 LIST="$PARTS_DIR/concat.txt"
 : > "$LIST"
+
+# Optional Drive mirror: each finished chunk is copied there right away and
+# restored from there when the local VM no longer has it.
+DRIVE_PARTS_DIR="${BATCH_DRIVE_DIR:-}"
+[ -n "$DRIVE_PARTS_DIR" ] && mkdir -p "$DRIVE_PARTS_DIR"
+
+part_is_valid() {
+  [ -s "$1" ] || return 1
+  local frames
+  frames="$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of csv=p=0 "$1" 2>/dev/null || true)"
+  printf '%s' "$frames" | grep -qE '^[0-9]+$' && [ "$frames" -gt 0 ]
+}
+
 i=0
 s=0
 while [ "$s" -lt "$DUR_INT" ]; do
   part="$(printf '%s/part_%04d.mp4' "$PARTS_DIR" "$i")"
+  drive_part=""
+  [ -n "$DRIVE_PARTS_DIR" ] && drive_part="$DRIVE_PARTS_DIR/$(basename "$part")"
   echo "file '$part'" >> "$LIST"
-  frames="$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of csv=p=0 "$part" 2>/dev/null || true)"
-  if [ -s "$part" ] && printf '%s' "$frames" | grep -qE '^[0-9]+$' && [ "$frames" -gt 0 ]; then
-    echo "==> chunk $i (${s}s) already done ($frames frames), skipping"
+  if part_is_valid "$part"; then
+    echo "==> chunk $i (${s}s) already done locally, skipping"
+  elif [ -n "$drive_part" ] && part_is_valid "$drive_part"; then
+    echo "==> chunk $i (${s}s) not local; restoring from Drive backup"
+    cp "$drive_part" "$part"
   else
     echo "==> chunk $i: start=${s}s duration=${CHUNK}s -> $part"
     rm -f "$part"
     upscalex-video -i "$IN" -o "$part" --start "$s" --duration "$CHUNK" "$@" \
       || { echo "error: chunk $i failed; rerun this script to resume from chunk $i" >&2; exit 1; }
-    frames="$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of csv=p=0 "$part" 2>/dev/null || true)"
-    if [ ! -s "$part" ] || ! printf '%s' "$frames" | grep -qE '^[0-9]+$' || [ "$frames" -le 0 ]; then
+    if ! part_is_valid "$part"; then
       echo "error: chunk $i produced no valid frames; rerun to retry this chunk" >&2
       exit 1
     fi
-    echo "==> chunk $i done ($frames frames)"
+    if [ -n "$drive_part" ]; then
+      if cp "$part" "$drive_part"; then
+        echo "==> chunk $i backed up to Drive: $drive_part"
+      else
+        echo "warning: Drive backup failed for chunk $i (local part kept)" >&2
+      fi
+    fi
   fi
   i=$((i + 1))
   s=$((s + CHUNK))
