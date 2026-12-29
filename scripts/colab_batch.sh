@@ -15,7 +15,7 @@
 #   bash scripts/colab_batch.sh /content/work/Kaliman.avi \
 #     /content/work/Kaliman_fast_x4.mp4 600 -- \
 #     --model fast --tile 0 --scale 4 --tensorrt --fp16 --codec h264_nvenc --verbose
-set -uo pipefail
+set -euo pipefail
 
 IN="${1:?usage: colab_batch.sh <input> <output> [chunk_seconds] [-- args...]}"
 OUT="${2:?usage: colab_batch.sh <input> <output> [chunk_seconds] [-- args...]}"
@@ -44,7 +44,14 @@ while [ "$s" -lt "$DUR_INT" ]; do
   else
     echo "==> chunk $i: start=${s}s duration=${CHUNK}s -> $part"
     rm -f "$part"
-    upscalex-video -i "$IN" -o "$part" --start "$s" --duration "$CHUNK" "$@"
+    upscalex-video -i "$IN" -o "$part" --start "$s" --duration "$CHUNK" "$@" \
+      || { echo "error: chunk $i failed; rerun this script to resume from chunk $i" >&2; exit 1; }
+    frames="$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of csv=p=0 "$part" 2>/dev/null || true)"
+    if [ ! -s "$part" ] || ! printf '%s' "$frames" | grep -qE '^[0-9]+$' || [ "$frames" -le 0 ]; then
+      echo "error: chunk $i produced no valid frames; rerun to retry this chunk" >&2
+      exit 1
+    fi
+    echo "==> chunk $i done ($frames frames)"
   fi
   i=$((i + 1))
   s=$((s + CHUNK))

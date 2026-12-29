@@ -181,7 +181,7 @@ if [ ! -f "$CUDA_LIB" ]; then
   CUDA_LIB="$(ldconfig -p | awk '/libcudart.so/{print $NF; exit}')"
 fi
 echo "cudart: $CUDA_LIB"
-RPATH_DIRS="/usr/local/cuda/lib64;$SDK_DIR/lib"
+RPATH_DIRS="/usr/local/nvidia/lib64;/usr/local/cuda/lib64;$SDK_DIR/lib"
 [ -n "${TRT_LIB:-}" ] && RPATH_DIRS="$TRT_LIB;$RPATH_DIRS"
 cmake -S . -B build-colab -DCMAKE_BUILD_TYPE=Release \
   -DUPSCALEX_CPU_ARCH=native \
