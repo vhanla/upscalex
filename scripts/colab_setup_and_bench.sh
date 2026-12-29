@@ -134,10 +134,21 @@ else
 fi
 
 # TensorRT runtime libraries via pip (needed by the TRT EP at runtime).
-echo "==> installing TensorRT runtime (pip)"
-pip install --quiet tensorrt || echo "warning: pip tensorrt install failed (CUDA fallback will be used)"
+# ORT 1.32's TensorRT EP links libnvinfer.so.10, so TensorRT must be the
+# 10.x line (latest pip defaults to 11.x, which fails to load and silently
+# falls back to CUDA). Pin the newest 10.16 patch release.
+echo "==> installing TensorRT 10.16 runtime (pip)"
+pip install --quiet "tensorrt==10.16.1.11" "tensorrt-cu13==10.16.1.11" \
+  "tensorrt-cu13-libs==10.16.1.11" "tensorrt-cu13-bindings==10.16.1.11" 2>/dev/null \
+  || pip install --quiet "tensorrt>=10,<11" \
+  || echo "warning: TensorRT 10.x install failed (CUDA fallback will be used)"
 TRT_LIB="$(python3 -c 'import tensorrt, os; print(os.path.join(os.path.dirname(tensorrt.__file__), "lib"))' 2>/dev/null || true)"
 echo "tensorrt lib dir: ${TRT_LIB:-none}"
+if [ -n "${TRT_LIB:-}" ] && ls "$TRT_LIB"/libnvinfer.so.10* >/dev/null 2>&1; then
+  echo "libnvinfer.so.10 present (ORT TRT EP requirement satisfied)"
+else
+  echo "warning: libnvinfer.so.10 not found in TRT lib dir; TensorRT EP will fall back to CUDA"
+fi
 
 export LD_LIBRARY_PATH="$SDK_DIR/lib:${TRT_LIB}:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
 
@@ -214,6 +225,7 @@ upscalex_drive_video() {
 echo
 echo "===== benchmark ====="
 if [ "$RUN_DRIVE" -eq 0 ]; then
+rm -f /content/out_trt_fp16.mp4 /content/out_cuda_nvenc.mp4 /content/out_cuda_x264.mp4 /content/out_tiled_x264.mp4
 SAMPLE="/content/sample_720p.mp4"
 if [ ! -f "$SAMPLE" ]; then
   ffmpeg -y -v error -f lavfi -i testsrc2=size=1280x720:rate=25:duration=4 \
