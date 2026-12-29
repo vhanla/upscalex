@@ -1,0 +1,17 @@
+# Build artifacts
+/build/
+/out/
+*.o
+*.a
+*.so
+compile_commands.json
+
+# Reference implementation and model weights (fetched/stored locally)
+/WinkyUpscaler-2/
+
+# Caches / editor files
+__pycache__/
+*.pyc
+.cache/
+*.swp
+*~
