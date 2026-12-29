@@ -221,13 +221,14 @@ struct Config {
     std::string start;   // ffmpeg -ss value (HH:MM:SS or seconds)
     double duration = 0.0;  // <= 0 = to EOF
     int gpu_mem_mb = 8192;
+    int backup_cq = 0;  // >0: also encode a smaller HEVC backup at this CQ
     bool verbose = false;
 };
 
 void print_usage(std::ostream& os) {
     os << "Usage: upscalex-video -i <in.mp4> -o <out.mp4> [--model fast|detailed] "
           "[--scale 2|4] [--tile 0|256|512] [--tensorrt] [--fp16] [--codec libx264|h264_nvenc|hevc_nvenc] "
-          "[--crf 18] [--cq 19] [--preset medium] [--start HH:MM:SS] [--duration SECS] [--verbose]\n"
+          "[--crf 18] [--cq 19] [--preset medium] [--backup-cq 28] [--start HH:MM:SS] [--duration SECS] [--verbose]\n"
        << "  -i, --input       Source video (decoded/raw BGR24 via ffmpeg pipe)\n"
        << "  -o, --output      Destination video (encoded via ffmpeg pipe, audio copied)\n"
        << "  --model           fast | detailed (default: detailed)\n"
@@ -240,6 +241,8 @@ void print_usage(std::ostream& os) {
        << "  --crf N           x264 constant-rate factor (default: 18); default for nvenc -cq\n"
        << "  --cq N            NVENC constant-quality value\n"
        << "  --preset NAME     Encoder preset (default: medium for x264, p5 for nvenc)\n"
+       << "  --backup-cq N     Also write <output>.backup.mp4 (HEVC NVENC at this CQ,\n"
+       << "                    e.g. 28 = ~4-6x smaller than a crf18 master; 0 = off)\n"
        << "  --start T         Start offset HH:MM:SS or seconds (default: 0)\n"
        << "  --duration SECS   Process at most this many seconds\n"
        << "  --gpu-mem-mb N    CUDA EP gpu_mem_limit in MiB (default: 8192)\n"
@@ -282,6 +285,7 @@ Config parse_args(int argc, char* argv[]) {
         else if (arg == "--crf") cfg.crf = parse_int_arg(need_value(i, "--crf"), "--crf");
         else if (arg == "--cq") cfg.cq = parse_int_arg(need_value(i, "--cq"), "--cq");
         else if (arg == "--preset") cfg.preset = need_value(i, "--preset");
+        else if (arg == "--backup-cq") cfg.backup_cq = parse_int_arg(need_value(i, "--backup-cq"), "--backup-cq");
         else if (arg == "--start") cfg.start = need_value(i, "--start");
         else if (arg == "--duration") cfg.duration = std::stod(need_value(i, "--duration"));
         else if (arg == "--gpu-mem-mb") cfg.gpu_mem_mb = parse_int_arg(need_value(i, "--gpu-mem-mb"), "--gpu-mem-mb");
@@ -300,6 +304,7 @@ Config parse_args(int argc, char* argv[]) {
     }
     if (cfg.crf < 0 || cfg.crf > 63) throw std::runtime_error("--crf must be in 0..63");
     if (cfg.cq != -1 && (cfg.cq < 0 || cfg.cq > 63)) throw std::runtime_error("--cq must be in 0..63");
+    if (cfg.backup_cq < 0 || cfg.backup_cq > 63) throw std::runtime_error("--backup-cq must be in 0..63");
     if (cfg.gpu_mem_mb <= 0) throw std::runtime_error("--gpu-mem-mb must be > 0");
     if (cfg.duration < 0) throw std::runtime_error("--duration must be >= 0");
     return cfg;
@@ -457,26 +462,50 @@ int main(int argc, char* argv[]) {
         if (cfg.duration > 0) decode_cmd += " -t " + fmt_g(cfg.duration);
         decode_cmd += " -i " + shell_quote(cfg.input) + " -an -f rawvideo -pix_fmt bgr24 -";
 
-        std::string encode_cmd = "ffmpeg -y -v error -f rawvideo -pix_fmt bgr24 -s " +
-                                 std::to_string(out_w) + "x" + std::to_string(out_h) + " -r " +
-                                 fmt_g(info.fps) + " -i -";
-        if (!cfg.start.empty()) encode_cmd += " -ss " + shell_quote(cfg.start);
-        // Bound the audio INPUT by duration instead of using output -t: an
-        // output -t makes ffmpeg exit while the inference thread may still
-        // deliver trailing frames, racing the pipe write at chunk ends.
-        if (cfg.duration > 0) encode_cmd += " -t " + fmt_g(cfg.duration);
-        encode_cmd += " -i " + shell_quote(cfg.input);
-        encode_cmd += " -map 0:v:0 -map 1:a?";
-        encode_cmd += " -c:v " + eff_codec;
-        if (eff_codec == "libx264") {
-            encode_cmd += " -preset " + shell_quote(cfg.preset.empty() ? "medium" : cfg.preset);
-            encode_cmd += " -crf " + std::to_string(cfg.crf);
-        } else {
-            encode_cmd += " -preset " + shell_quote(cfg.preset.empty() ? "p5" : cfg.preset);
-            encode_cmd += " -cq " + std::to_string(cfg.cq >= 0 ? cfg.cq : cfg.crf);
+        auto build_encode_cmd = [&](const std::string& codec, const std::string& out_path,
+                                  int cq_override, const std::string& preset_override) {
+            std::string cmd = "ffmpeg -y -v error -f rawvideo -pix_fmt bgr24 -s " +
+                              std::to_string(out_w) + "x" + std::to_string(out_h) + " -r " +
+                              fmt_g(info.fps) + " -i -";
+            if (!cfg.start.empty()) cmd += " -ss " + shell_quote(cfg.start);
+            // Bound the audio INPUT by duration instead of using output -t: an
+            // output -t makes ffmpeg exit while the inference thread may still
+            // deliver trailing frames, racing the pipe write at chunk ends.
+            if (cfg.duration > 0) cmd += " -t " + fmt_g(cfg.duration);
+            cmd += " -i " + shell_quote(cfg.input);
+            cmd += " -map 0:v:0 -map 1:a?";
+            cmd += " -c:v " + codec;
+            if (codec == "libx264") {
+                cmd += " -preset " +
+                       shell_quote(preset_override.empty()
+                                       ? (cfg.preset.empty() ? "medium" : cfg.preset)
+                                       : preset_override);
+                cmd += " -crf " + std::to_string(cfg.crf);
+            } else {
+                cmd += " -preset " +
+                       shell_quote(preset_override.empty()
+                                       ? (cfg.preset.empty() ? "p5" : cfg.preset)
+                                       : preset_override);
+                cmd += " -cq " +
+                       std::to_string(cq_override >= 0 ? cq_override
+                                                       : (cfg.cq >= 0 ? cfg.cq : cfg.crf));
+            }
+            cmd += " -pix_fmt yuv420p -c:a copy";
+            cmd += " " + shell_quote(out_path);
+            return cmd;
+        };
+        const std::string encode_cmd = build_encode_cmd(eff_codec, cfg.output, -1, "");
+
+        // Optional smaller backup encode (HEVC) written in parallel by the
+        // consumer thread: a crf18 master of noisy upscaled content can pass
+        // 15 GB (whole Drive quota), while cq28 HEVC is ~4-6x smaller.
+        std::string backup_path;
+        if (cfg.backup_cq > 0) {
+            const size_t dot = cfg.output.find_last_of('.');
+            backup_path = (dot == std::string::npos)
+                              ? cfg.output + ".backup.mp4"
+                              : cfg.output.substr(0, dot) + ".backup" + cfg.output.substr(dot);
         }
-        encode_cmd += " -pix_fmt yuv420p -c:a copy";
-        encode_cmd += " " + shell_quote(cfg.output);
 
         std::signal(SIGINT, on_sigint);
         std::signal(SIGPIPE, SIG_IGN);
@@ -491,6 +520,19 @@ int main(int argc, char* argv[]) {
             std::cerr << "error: cannot start encoder ffmpeg\n";
             pclose(dec);
             return 1;
+        }
+        FILE* enc2 = nullptr;
+        bool backup_failed = false;
+        if (!backup_path.empty()) {
+            enc2 = popen(build_encode_cmd("hevc_nvenc", backup_path, cfg.backup_cq, "p5")
+                             .c_str(),
+                         "w");
+            if (!enc2) {
+                std::fprintf(stderr,
+                             "warning: could not start backup encoder; continuing "
+                             "without backup\n");
+                backup_failed = true;
+            }
         }
 
         BoundedQueue<FrameItem> decode_q(4);
@@ -569,6 +611,13 @@ int main(int argc, char* argv[]) {
                 infer_q.abortAll();
                 break;
             }
+            if (enc2 && !pipe_write_all(enc2, item.data.data(), item.data.size())) {
+                std::fprintf(stderr,
+                             "warning: backup encoder died; continuing without backup\n");
+                pclose(enc2);
+                enc2 = nullptr;
+                backup_failed = true;
+            }
             const uint64_t done = frames_done.fetch_add(1, std::memory_order_relaxed) + 1;
             if (cfg.verbose) {
                 const auto now = std::chrono::steady_clock::now();
@@ -603,6 +652,8 @@ int main(int argc, char* argv[]) {
         t_infer.join();
         const bool dec_ok = pipe_close_ok(dec);
         const bool enc_ok = pipe_close_ok(enc);
+        if (enc2 && !pipe_close_ok(enc2)) backup_failed = true;
+        enc2 = nullptr;
 
         const double elapsed =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_wall).count();
@@ -618,6 +669,10 @@ int main(int argc, char* argv[]) {
                     in_w, in_h, fmt_g(info.fps).c_str(), out_w, out_h, cfg.scale,
                     cfg.tile == 0 ? "full-frame" : std::to_string(cfg.tile).c_str(),
                     provider.c_str(), eff_codec.c_str());
+        if (!backup_path.empty()) {
+            std::printf("backup: %s (hevc_nvenc cq %d%s)\n", backup_path.c_str(),
+                        cfg.backup_cq, backup_failed ? ", FAILED - see warning above" : "");
+        }
 
         const std::string err = get_error();
         if (!err.empty()) {
