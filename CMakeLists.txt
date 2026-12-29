@@ -112,4 +112,14 @@ add_executable(upscalex-video src/video_cli.cpp)
 target_compile_definitions(upscalex-video PRIVATE
   UPSCALEX_DEFAULT_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/WinkyUpscaler-2/weights")
 target_link_libraries(upscalex-video PRIVATE upscalex_core)
+# Optional embedded RUNPATH (e.g. the Colab script passes the ORT SDK and
+# TensorRT lib dirs so installed binaries run in shells without
+# LD_LIBRARY_PATH, which does not persist across colab ssh invocations).
+set(UPSCALEX_EXTRA_RPATH "" CACHE STRING "Extra RUNPATH entries for the CLI binaries")
+if(UPSCALEX_EXTRA_RPATH)
+  set_target_properties(upscalex upscalex-video PROPERTIES
+    BUILD_RPATH "${UPSCALEX_EXTRA_RPATH}"
+    INSTALL_RPATH "${UPSCALEX_EXTRA_RPATH}")
+endif()
+
 install(TARGETS upscalex upscalex-video RUNTIME DESTINATION bin)
