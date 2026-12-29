@@ -24,9 +24,9 @@
 # smaller, so the backup is the copy that actually fits.
 #
 # Example (Colab, fast full-frame with TensorRT FP16):
-#   BATCH_DRIVE_DIR=/content/drive/MyDrive/Kaliman_fast_x4.parts \
-#   bash scripts/colab_batch.sh /content/work/Kaliman.avi \
-#     /content/work/Kaliman_fast_x4.mp4 600 -- \
+#   BATCH_DRIVE_DIR=/content/drive/MyDrive/example_upscaled.parts \
+#   bash scripts/colab_batch.sh /content/work/example.mp4 \
+#     /content/work/example_upscaled.mp4 600 -- \
 #     --model fast --tile 0 --scale 4 --tensorrt --fp16 --codec h264_nvenc --verbose
 set -euo pipefail
 
