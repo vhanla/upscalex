@@ -389,6 +389,25 @@ int main(int argc, char* argv[]) {
         const int in_h = info.height;
         const int out_w = in_w * cfg.scale;
         const int out_h = in_h * cfg.scale;
+        // NVENC on Turing-class GPUs (T4) caps frames at 4096 px per side;
+        // larger outputs would fail mid-encode. Fall back to libx264 with a
+        // loud warning instead (override with UPSCALEX_NVENC_MAX_PX).
+        std::string eff_codec = cfg.codec;
+        if (cfg.codec == "h264_nvenc" || cfg.codec == "hevc_nvenc") {
+            int nvenc_max_px = 4096;
+            if (const char* e = std::getenv("UPSCALEX_NVENC_MAX_PX")) {
+                const int v = std::atoi(e);
+                if (v > 0) nvenc_max_px = v;
+            }
+            if (out_w > nvenc_max_px || out_h > nvenc_max_px) {
+                std::fprintf(stderr,
+                             "warning: %s output %dx%d exceeds the %dpx NVENC limit "
+                             "of Turing-class GPUs; falling back to libx264 "
+                             "(set UPSCALEX_NVENC_MAX_PX to override)\n",
+                             cfg.codec.c_str(), out_w, out_h, nvenc_max_px);
+                eff_codec = "libx264";
+            }
+        }
         const size_t in_bytes = static_cast<size_t>(in_w) * in_h * 3;
         const size_t out_bytes = static_cast<size_t>(out_w) * out_h * 3;
 
@@ -429,7 +448,7 @@ int main(int argc, char* argv[]) {
             std::cout << "io: " << in_w << "x" << in_h << "@" << fmt_g(info.fps) << " -> "
                       << out_w << "x" << out_h << " (tile "
                       << (cfg.tile == 0 ? std::string("full-frame") : std::to_string(cfg.tile))
-                      << ", codec " << cfg.codec << ")\n";
+                      << ", codec " << eff_codec << ")\n";
         }
 
         // ffmpeg pipelines.
@@ -444,8 +463,8 @@ int main(int argc, char* argv[]) {
         if (!cfg.start.empty()) encode_cmd += " -ss " + shell_quote(cfg.start);
         encode_cmd += " -i " + shell_quote(cfg.input);
         encode_cmd += " -map 0:v:0 -map 1:a?";
-        encode_cmd += " -c:v " + cfg.codec;
-        if (cfg.codec == "libx264") {
+        encode_cmd += " -c:v " + eff_codec;
+        if (eff_codec == "libx264") {
             encode_cmd += " -preset " + shell_quote(cfg.preset.empty() ? "medium" : cfg.preset);
             encode_cmd += " -crf " + std::to_string(cfg.crf);
         } else {
@@ -595,7 +614,7 @@ int main(int argc, char* argv[]) {
         std::printf("io: %dx%d@%s -> %dx%d (scale %d, tile %s, provider %s, codec %s)\n",
                     in_w, in_h, fmt_g(info.fps).c_str(), out_w, out_h, cfg.scale,
                     cfg.tile == 0 ? "full-frame" : std::to_string(cfg.tile).c_str(),
-                    provider.c_str(), cfg.codec.c_str());
+                    provider.c_str(), eff_codec.c_str());
 
         const std::string err = get_error();
         if (!err.empty()) {

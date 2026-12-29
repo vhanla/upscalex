@@ -462,6 +462,7 @@ class UpscalerImpl {
         // TensorRT first (highest priority) when requested; a missing provider
         // in this ORT build is a clean fallthrough to CUDA below.
         bool trt_appended = false;
+        std::string trt_fail_reason;
         if (cfg_.use_tensorrt) {
             try {
                 // Engine cache directory: UPSCALEX_TRT_CACHE_DIR when set (on
@@ -482,8 +483,9 @@ class UpscalerImpl {
                 trt.trt_engine_cache_path = cache_dir.c_str();
                 opts.AppendExecutionProvider_TensorRT(trt);
                 trt_appended = true;
-            } catch (const std::exception&) {
+            } catch (const std::exception& ex) {
                 trt_appended = false;
+                trt_fail_reason = ex.what();
             }
         }
         append_cuda(opts);
@@ -503,6 +505,9 @@ class UpscalerImpl {
         };
         if (!try_create(opts)) {
             if (trt_appended) {
+                std::fprintf(stderr,
+                             "[upscalex] TensorRT session creation failed; "
+                             "falling back to CUDA\n");
                 Ort::SessionOptions o2;
                 o2.SetIntraOpNumThreads(4);
                 o2.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
@@ -514,6 +519,12 @@ class UpscalerImpl {
             } else {
                 throw std::runtime_error("failed to create ONNX session: " + model_path);
             }
+        }
+        if (cfg_.use_tensorrt && !trt_appended) {
+            std::fprintf(stderr,
+                         "[upscalex] TensorRT unavailable (%s); using CUDA\n",
+                         trt_fail_reason.empty() ? "provider not registered"
+                                                 : trt_fail_reason.c_str());
         }
         provider_label_ = trt_appended ? "TensorRT+CUDA" : "CUDA";
         session_.emplace(raw_session);

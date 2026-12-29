@@ -225,7 +225,7 @@ ffprobe -v error -show_entries stream=codec_type,width,height,nb_frames -of csv 
 run_bench() {
   local label="$1"; shift
   echo "--- bench: $label ---"
-  "$@" 2>&1 | tail -5
+  "$@" 2>&1 | tail -25
 }
 
 # Preferred path: TensorRT FP16 + NVENC. Fallbacks shrink gracefully.
