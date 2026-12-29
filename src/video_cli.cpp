@@ -461,6 +461,10 @@ int main(int argc, char* argv[]) {
                                  std::to_string(out_w) + "x" + std::to_string(out_h) + " -r " +
                                  fmt_g(info.fps) + " -i -";
         if (!cfg.start.empty()) encode_cmd += " -ss " + shell_quote(cfg.start);
+        // Bound the audio INPUT by duration instead of using output -t: an
+        // output -t makes ffmpeg exit while the inference thread may still
+        // deliver trailing frames, racing the pipe write at chunk ends.
+        if (cfg.duration > 0) encode_cmd += " -t " + fmt_g(cfg.duration);
         encode_cmd += " -i " + shell_quote(cfg.input);
         encode_cmd += " -map 0:v:0 -map 1:a?";
         encode_cmd += " -c:v " + eff_codec;
@@ -472,7 +476,6 @@ int main(int argc, char* argv[]) {
             encode_cmd += " -cq " + std::to_string(cfg.cq >= 0 ? cfg.cq : cfg.crf);
         }
         encode_cmd += " -pix_fmt yuv420p -c:a copy";
-        if (cfg.duration > 0) encode_cmd += " -t " + fmt_g(cfg.duration);
         encode_cmd += " " + shell_quote(cfg.output);
 
         std::signal(SIGINT, on_sigint);

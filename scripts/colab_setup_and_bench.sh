@@ -143,6 +143,12 @@ pip install --quiet "tensorrt==10.16.1.11" "tensorrt-cu13==10.16.1.11" \
   || pip install --quiet "tensorrt>=10,<11" \
   || echo "warning: TensorRT 10.x install failed (CUDA fallback will be used)"
 TRT_LIB="$(python3 -c 'import tensorrt, os; print(os.path.join(os.path.dirname(tensorrt.__file__), "lib"))' 2>/dev/null || true)"
+if ! ls "${TRT_LIB:-/nonexistent}"/libnvinfer.so.10* >/dev/null 2>&1; then
+  PURELIB="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])' 2>/dev/null || true)"
+  found_lib="$(find "${PURELIB:-/usr/local/lib/python3.13/dist-packages}" -name 'libnvinfer.so.10*' 2>/dev/null | head -1)"
+  [ -n "$found_lib" ] && TRT_LIB="$(dirname "$found_lib")"
+fi
+python3 -c 'import tensorrt; print("tensorrt python version:", tensorrt.__version__)' 2>/dev/null || true
 echo "tensorrt lib dir: ${TRT_LIB:-none}"
 if [ -n "${TRT_LIB:-}" ] && ls "$TRT_LIB"/libnvinfer.so.10* >/dev/null 2>&1; then
   echo "libnvinfer.so.10 present (ORT TRT EP requirement satisfied)"
@@ -181,8 +187,24 @@ if [ ! -f "$CUDA_LIB" ]; then
   CUDA_LIB="$(ldconfig -p | awk '/libcudart.so/{print $NF; exit}')"
 fi
 echo "cudart: $CUDA_LIB"
+# Reuse binaries cached on Drive from a previous session when the git commit
+# and ORT SDK match (their RUNPATH points at this SDK path), else rebuild.
+BIN_CACHE="/content/drive/MyDrive/upscalex-bin"
+SKIP_BUILD=0
+HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+if [ -f "$BIN_CACHE/.commit" ] && [ -n "$HEAD_SHA" ] && [ -x "$BIN_CACHE/upscalex-video" ]; then
+  cached_sha="$(sed -n '1p' "$BIN_CACHE/.commit")"
+  cached_sdk="$(sed -n '2p' "$BIN_CACHE/.commit")"
+  if [ "$cached_sha" = "$HEAD_SHA" ] && [ "$cached_sdk" = "$(basename "$SDK_DIR")" ]; then
+    echo "==> reusing cached binaries from Drive ($BIN_CACHE, commit $HEAD_SHA), skipping build"
+    cp -f "$BIN_CACHE/upscalex" "$BIN_CACHE/upscalex-video" /usr/local/bin/
+    SKIP_BUILD=1
+  fi
+fi
+
 RPATH_DIRS="/usr/local/nvidia/lib64;/usr/local/cuda/lib64;$SDK_DIR/lib"
 [ -n "${TRT_LIB:-}" ] && RPATH_DIRS="$TRT_LIB;$RPATH_DIRS"
+if [ "$SKIP_BUILD" -eq 0 ]; then
 cmake -S . -B build-colab -DCMAKE_BUILD_TYPE=Release \
   -DUPSCALEX_CPU_ARCH=native \
   -DUPSCALEX_EXTRA_RPATH="$RPATH_DIRS" \
@@ -194,8 +216,18 @@ cmake -S . -B build-colab -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-colab -j "$(nproc)" || { echo "error: build failed"; exit 1; }
 ls -lh build-colab/upscalex build-colab/upscalex-video
 cmake --install build-colab --prefix /usr/local || { echo "error: install failed"; exit 1; }
+fi
 echo "installed: $(command -v upscalex || true) $(command -v upscalex-video || true)"
 command -v upscalex-video >/dev/null || { echo "error: upscalex-video not on PATH after install"; exit 1; }
+
+# Cache the just-built binaries on Drive for the next session (best effort).
+if [ -d /content/drive/MyDrive ]; then
+  mkdir -p "$BIN_CACHE" 2>/dev/null || true
+  if cp -f /usr/local/bin/upscalex /usr/local/bin/upscalex-video "$BIN_CACHE/" 2>/dev/null; then
+    { git rev-parse HEAD 2>/dev/null; basename "$SDK_DIR"; } > "$BIN_CACHE/.commit" 2>/dev/null || true
+    echo "cached binaries on Drive: $BIN_CACHE (commit $(git rev-parse --short HEAD 2>/dev/null))"
+  fi
+fi
 
 # ------------------------------------------------------------- Drive helper --
 # upscalex_drive_video <input-on-Drive> <output-on-Drive> [extra args...]
@@ -227,7 +259,7 @@ upscalex_drive_video() {
 # ------------------------------------------------------------------- bench ---
 echo
 echo "===== benchmark ====="
-if [ "$RUN_DRIVE" -eq 0 ]; then
+if [ "$RUN_DRIVE" -eq 0 ] && [ "${SKIP_BENCH:-0}" != "1" ]; then
 rm -f /content/out_trt_fp16.mp4 /content/out_cuda_nvenc.mp4 /content/out_cuda_x264.mp4 /content/out_tiled_x264.mp4
 SAMPLE="/content/sample_720p.mp4"
 if [ ! -f "$SAMPLE" ]; then
