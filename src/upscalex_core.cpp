@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -462,14 +463,22 @@ class UpscalerImpl {
         bool trt_appended = false;
         if (cfg_.use_tensorrt) {
             try {
+                // Engine cache directory: UPSCALEX_TRT_CACHE_DIR when set (on
+                // Colab this can point at Drive to persist FP16 engines
+                // across sessions), /tmp otherwise.
+                const char* cache_env = std::getenv("UPSCALEX_TRT_CACHE_DIR");
+                const std::string cache_dir =
+                    (cache_env != nullptr && cache_env[0] != '\0')
+                        ? cache_env
+                        : "/tmp/upscalex_trt_cache";
                 std::error_code ec;
-                std::filesystem::create_directories("/tmp/upscalex_trt_cache", ec);
+                std::filesystem::create_directories(cache_dir, ec);
                 OrtTensorRTProviderOptions trt{};
                 trt.device_id = cfg_.device_id;
                 trt.trt_max_workspace_size = static_cast<size_t>(1) << 30;
                 trt.trt_fp16_enable = cfg_.enable_fp16 ? 1 : 0;
                 trt.trt_engine_cache_enable = 1;
-                trt.trt_engine_cache_path = "/tmp/upscalex_trt_cache";
+                trt.trt_engine_cache_path = cache_dir.c_str();
                 opts.AppendExecutionProvider_TensorRT(trt);
                 trt_appended = true;
             } catch (const std::exception&) {

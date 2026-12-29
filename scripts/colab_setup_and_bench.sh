@@ -13,9 +13,34 @@
 # unavailable on the instance).
 set -uo pipefail
 
-ROOT="${1:-/content/upscalex}"
+# Subcommand: "drive <input-on-Drive> <output-on-Drive> [extra args]" runs the
+# setup (idempotent) and then processes one Drive video (see function below).
+RUN_DRIVE=0
+DRIVE_ARGS=()
+if [ "${1:-}" = "drive" ]; then
+  shift
+  RUN_DRIVE=1
+  DRIVE_ARGS=("$@")
+  set --
+  ROOT="${UPSCALEX_ROOT:-/content/upscalex}"
+else
+  ROOT="${1:-/content/upscalex}"
+fi
 cd "$ROOT" || { echo "error: repo not found at $ROOT (sync this repo to Colab first)"; exit 1; }
 echo "==> upscalex Colab setup in $ROOT"
+
+# TensorRT engine cache: persist FP16 engines on Drive when it is mounted so
+# they survive across Colab sessions; override with UPSCALEX_TRT_CACHE_DIR.
+if [ -z "${UPSCALEX_TRT_CACHE_DIR:-}" ]; then
+  if [ -d /content/drive/MyDrive ]; then
+    UPSCALEX_TRT_CACHE_DIR="/content/drive/MyDrive/.upscalex_trt_cache"
+  else
+    UPSCALEX_TRT_CACHE_DIR="/tmp/upscalex_trt_cache"
+  fi
+fi
+export UPSCALEX_TRT_CACHE_DIR
+mkdir -p "$UPSCALEX_TRT_CACHE_DIR"
+echo "TRT engine cache: $UPSCALEX_TRT_CACHE_DIR"
 
 # ---------------------------------------------------------------- hardware ---
 echo
@@ -96,6 +121,11 @@ for f in WinkyUpscaler2-Fast_x4_dynamic.onnx WinkyUpscaler2-Detailed_x4_dynamic.
   fi
 done
 ls -lh WinkyUpscaler-2/weights/*.onnx
+mkdir -p "$ROOT/models"
+cp -f WinkyUpscaler-2/weights/*.onnx "$ROOT/models/" 2>/dev/null || true
+export UPSCALEX_MODELS_DIR="$ROOT/models"
+echo "UPSCALEX_MODELS_DIR=$UPSCALEX_MODELS_DIR"
+grep -q "UPSCALEX_MODELS_DIR" ~/.bashrc 2>/dev/null || echo "export UPSCALEX_MODELS_DIR=$ROOT/models" >> ~/.bashrc
 
 # ------------------------------------------------------------------- build ---
 echo
@@ -114,10 +144,40 @@ cmake -S . -B build-colab -DCMAKE_BUILD_TYPE=Release \
   -DCUDART_LIBRARY="$CUDA_LIB"
 cmake --build build-colab -j "$(nproc)"
 ls -lh build-colab/upscalex build-colab/upscalex-video
+cmake --install build-colab --prefix /usr/local
+echo "installed: $(command -v upscalex || true) $(command -v upscalex-video || true)"
+
+# ------------------------------------------------------------- Drive helper --
+# upscalex_drive_video <input-on-Drive> <output-on-Drive> [extra args...]
+# Copies the source to fast local storage (/content/work), upscales there with
+# TensorRT FP16 full-frame (fxcodec fallback chain: hevc_nvenc -> h264_nvenc
+# -> libx264), then copies the result back to Drive.
+upscalex_drive_video() {
+  local in_drive="$1" out_drive="$2"; shift 2
+  local local_in="/content/work/$(basename "$in_drive")"
+  local local_out="/content/work/$(basename "$out_drive")"
+  mkdir -p /content/work "$(dirname "$out_drive")"
+  echo "==> copy Drive -> local: $in_drive -> $local_in"
+  cp "$in_drive" "$local_in"
+  echo "==> upscaling (tile 0, TensorRT FP16, hevc_nvenc; fallbacks automatic)"
+  if ! upscalex-video -i "$local_in" -o "$local_out" --model detailed --tile 0 --scale 4 \
+      --codec hevc_nvenc --tensorrt --fp16 --verbose "$@"; then
+    echo "HEVC/NVENC path failed; retrying h264_nvenc + TensorRT"
+    upscalex-video -i "$local_in" -o "$local_out" --model detailed --tile 0 --scale 4 \
+        --codec h264_nvenc --tensorrt --fp16 --verbose "$@" || \
+    upscalex-video -i "$local_in" -o "$local_out" --model detailed --tile 0 --scale 4 \
+        --codec libx264 --crf 18 --verbose "$@"
+  fi
+  echo "==> copy local -> Drive: $local_out -> $out_drive"
+  cp "$local_out" "$out_drive"
+  echo "done: $out_drive"
+  ffprobe -v error -show_entries stream=codec_type,width,height -of csv "$out_drive" || true
+}
 
 # ------------------------------------------------------------------- bench ---
 echo
 echo "===== benchmark ====="
+if [ "$RUN_DRIVE" -eq 0 ]; then
 SAMPLE="/content/sample_720p.mp4"
 if [ ! -f "$SAMPLE" ]; then
   ffmpeg -y -v error -f lavfi -i testsrc2=size=1280x720:rate=25:duration=4 \
@@ -134,23 +194,23 @@ run_bench() {
 
 # Preferred path: TensorRT FP16 + NVENC. Fallbacks shrink gracefully.
 if ! run_bench "detailed tile0 TRT-FP16 NVENC" \
-      ./build-colab/upscalex-video -i "$SAMPLE" -o /content/out_trt_fp16.mp4 \
+      upscalex-video -i "$SAMPLE" -o /content/out_trt_fp16.mp4 \
       --model detailed --tile 0 --scale 4 --tensorrt --fp16 \
       --codec h264_nvenc --crf 18 --duration 2 --verbose; then
   echo "TensorRT/NVENC path failed; retrying CUDA + NVENC"
   run_bench "detailed tile0 CUDA NVENC" \
-      ./build-colab/upscalex-video -i "$SAMPLE" -o /content/out_cuda_nvenc.mp4 \
+      upscalex-video -i "$SAMPLE" -o /content/out_cuda_nvenc.mp4 \
       --model detailed --tile 0 --scale 4 \
       --codec h264_nvenc --crf 18 --duration 2 --verbose || \
   run_bench "detailed tile0 CUDA libx264" \
-      ./build-colab/upscalex-video -i "$SAMPLE" -o /content/out_cuda_x264.mp4 \
+      upscalex-video -i "$SAMPLE" -o /content/out_cuda_x264.mp4 \
       --model detailed --tile 0 --scale 4 \
       --codec libx264 --crf 18 --duration 2 --verbose
 fi
 
 # Steady-state comparison: tiled CUDA, same 2 s window.
 run_bench "detailed tile256 CUDA libx264 (comparison)" \
-    ./build-colab/upscalex-video -i "$SAMPLE" -o /content/out_tiled_x264.mp4 \
+    upscalex-video -i "$SAMPLE" -o /content/out_tiled_x264.mp4 \
     --model detailed --tile 256 --scale 4 \
     --codec libx264 --crf 18 --duration 2 --verbose || true
 
@@ -162,4 +222,10 @@ for f in /content/out_*.mp4; do
   ffprobe -v error -show_entries stream=codec_type,width,height,nb_frames -of csv "$f"
 done
 nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv
+fi
+
+if [ "$RUN_DRIVE" -eq 1 ]; then
+  upscalex_drive_video "${DRIVE_ARGS[@]}"
+fi
+
 echo "==> done"
